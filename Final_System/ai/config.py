@@ -103,7 +103,13 @@ BRIGHTNESS_DEAD_ZONE=0.08         #|gamma-1| below this = leave frame untouched
 EVENT_DEDUP_SECONDS=600      #Same track is never reported twice within this window
 EVENT_MIN_TRACK_SECONDS=0    #A track must be visible this long before its first event (0 = report as soon as voted)
 EVENT_STABLE_SECONDS=3       #Combined status (UNIFORM/NO_CARD/BOTH) must stay unchanged this long before it is sent (keep > LABEL_HOLD_SECONDS)
+EVENT_STABLE_FRAMES=4        #Minimum consecutive stable AI frames required once EVENT_STABLE_SECONDS > 0
+EVENT_TAIL_FRAMES=4          #Number of most recent samples in history checked for tail convergence
+EVENT_TAIL_MIN_RATIO=0.75    #Minimum share of the recent tail samples that must agree with the voted label
 EVENT_MIN_VOTES=10           #Each criterion (uniform, card) needs at least this many samples in its history before an event is sent
+EVENT_REID_WINDOW_SECONDS=20 #Seconds to remember spatial + appearance signature of recently reported people
+EVENT_REID_HIST_THRESHOLD=0.72 #Minimum HSV histogram correlation to treat a nearby new track_id as the same person
+EVENT_REID_MAX_CENTER_DIST=0.35 #Maximum normalized center distance relative to frame diagonal for spatial-appearance dedup
 EVIDENCE_MIN_SIZE=32         #Minimum crop width/height (pixels) for a valid evidence image
 EVIDENCE_PADDING=0.08        #Extra margin around the person box in the evidence crop
 

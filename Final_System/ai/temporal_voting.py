@@ -20,6 +20,20 @@ class VotingResult:
     card_confidence: float | None = None
     uniform_votes: int = 0  # samples currently in the uniform history
     card_votes: int = 0     # samples currently in the card history
+    is_converged: bool = True
+
+
+def _is_tail_consistent(history, chosen_label: str) -> bool:
+    """Return True when the most recent tail samples consistently agree with chosen_label."""
+    if chosen_label == WAITING or not history:
+        return False
+    tail_n = max(1, int(getattr(my_config, "EVENT_TAIL_FRAMES", 4)))
+    min_ratio = float(getattr(my_config, "EVENT_TAIL_MIN_RATIO", 0.75))
+    tail = list(history)[-tail_n:]
+    if not tail:
+        return False
+    matches = sum(1 for label, _ in tail if label == chosen_label)
+    return (matches / len(tail)) >= min_ratio
 
 
 def _decide_stable(
@@ -101,6 +115,7 @@ class TemporalVoting:
         self.missing_counter = {}
         self.uniform_locked_state: dict[int, tuple[str, float]] = {}
         self.card_locked_state: dict[int, tuple[str, float]] = {}
+        self.committed_state: dict[int, tuple[str, str, float | None, float | None]] = {}
 
     def reset(self, len_history: int | None = None):
         """Forget every track (new video source, user reset or changed window length)."""
@@ -111,6 +126,23 @@ class TemporalVoting:
         self.missing_counter.clear()
         self.uniform_locked_state.clear()
         self.card_locked_state.clear()
+        self.committed_state.clear()
+
+    def commit_track(
+        self,
+        track_id: int,
+        uniform_label: str,
+        card_label: str,
+        uniform_confidence: float | None = None,
+        card_confidence: float | None = None,
+    ) -> None:
+        """Freeze a track's labels once its violation has been finalized and sent to the API."""
+        self.committed_state[int(track_id)] = (
+            uniform_label,
+            card_label,
+            uniform_confidence,
+            card_confidence,
+        )
 
     def _append(self, histories: dict, track_id: int, prediction, min_conf: float = None):
         if prediction is None:
@@ -165,7 +197,22 @@ class TemporalVoting:
         for track_id in self.missing_counter:
             u_history = self.uniform_histories.get(track_id, ())
             c_history = self.card_histories.get(track_id, ())
-            
+
+            if track_id in self.committed_state:
+                u_label, c_label, u_conf, c_conf = self.committed_state[track_id]
+                results_voting[track_id] = VotingResult(
+                    label=u_label,
+                    matched_count=max(len(u_history), len(c_history)),
+                    uniform_label=u_label,
+                    card_label=c_label,
+                    uniform_confidence=u_conf,
+                    card_confidence=c_conf,
+                    uniform_votes=len(u_history),
+                    card_votes=len(c_history),
+                    is_converged=True,
+                )
+                continue
+
             u_locked = self.uniform_locked_state.get(track_id)
             c_locked = self.card_locked_state.get(track_id)
 
@@ -177,6 +224,8 @@ class TemporalVoting:
             if new_c_locked is not None:
                 self.card_locked_state[track_id] = new_c_locked
 
+            converged = _is_tail_consistent(u_history, u_label) and _is_tail_consistent(c_history, c_label)
+
             results_voting[track_id] = VotingResult(
                 label=u_label,
                 matched_count=max(len(u_history), len(c_history)),
@@ -186,6 +235,7 @@ class TemporalVoting:
                 card_confidence=c_conf,
                 uniform_votes=len(u_history),
                 card_votes=len(c_history),
+                is_converged=converged,
             )
 
         return results_voting
@@ -204,3 +254,4 @@ class TemporalVoting:
             self.missing_counter.pop(track_id, None)
             self.uniform_locked_state.pop(track_id, None)
             self.card_locked_state.pop(track_id, None)
+            self.committed_state.pop(track_id, None)
