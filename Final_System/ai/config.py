@@ -9,7 +9,7 @@ import torch
 CURRENT_FILE=Path(__file__).resolve() #Get current folder path
 ROOT_DIR=CURRENT_FILE  .parent.parent
 DETECT_PERSON_PATH=ROOT_DIR /"models"/"detector.pt"
-CLASSIFY_UNIFORM_PATH = ROOT_DIR /"models"/"kd_student_seed42_best_ver1.pt"
+CLASSIFY_UNIFORM_PATH = ROOT_DIR /"models"/"kd_student_ver3.pt"
 DETECT_CARD_PATH = ROOT_DIR / "models" / "detect_card.pt"
 CLASSIFY_CARD_PATH = DETECT_CARD_PATH
 DETECTOR_MODEL_NAME="YOLO26"

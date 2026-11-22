@@ -190,7 +190,7 @@ class App:
         # Long windows let one person's whole visit vote, instead of only the first few frames.
         p["LEN_HISTORY"] = min(max(int(p["LEN_HISTORY"]), 3), 1000)
         p["VOTING_THREDSHOLD"] = min(max(int(p["VOTING_THREDSHOLD"]), 1), p["LEN_HISTORY"])
-        p["VIOLATION_RATIO"] = min(max(float(p["VIOLATION_RATIO"]), 0.5), 1.0)
+        p["VIOLATION_RATIO"] = min(max(float(p["VIOLATION_RATIO"]), 0.1), 1.0)
         p["MISSING_COUNTER_THRESHOLD"] = min(max(int(p["MISSING_COUNTER_THRESHOLD"]), 1), 300)
         p["EVENT_DEDUP_SECONDS"] = min(max(int(p["EVENT_DEDUP_SECONDS"]), 10), 86400)
         p["EVENT_MIN_TRACK_SECONDS"] = min(max(float(p.get("EVENT_MIN_TRACK_SECONDS", 0)), 0.0), 30.0)
