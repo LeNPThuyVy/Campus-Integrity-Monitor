@@ -364,3 +364,254 @@ def test_compliant_in_between_restarts_the_stability_timer():
             reported.append(index)
     # Timer restarts at index 3 (after the compliant frame) -> sent at index 6.
     assert reported == [6]
+
+
+# ---------------------------------------------------------------- convergence, best-frame & multi-layer dedup
+def _person_frame(bbox=(200, 100, 320, 380), shirt_bgr=(30, 30, 210), seed=42):
+    """Create a 480x640 frame with a distinct textured shirt inside bbox for Re-ID & sharpness tests."""
+    rng = np.random.default_rng(seed)
+    frame = rng.integers(10, 40, size=(480, 640, 3), dtype=np.uint8)
+    x1, y1, x2, y2 = bbox
+    bh = y2 - y1
+    bw = x2 - x1
+    # Paint textured shirt across torso region so Laplacian variance & HSV histogram are well-defined.
+    ty1, ty2 = max(0, y1 + int(bh * 0.10)), min(480, y1 + int(bh * 0.70))
+    tx1, tx2 = max(0, x1), min(640, x2)
+    shirt_patch = np.empty((ty2 - ty1, tx2 - tx1, 3), dtype=np.uint8)
+    shirt_patch[:, :] = shirt_bgr
+    noise = rng.integers(-15, 16, size=shirt_patch.shape, dtype=np.int16)
+    shirt_patch = np.clip(shirt_patch.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    # Add crisp horizontal stripe texture for sharpness
+    if shirt_patch.shape[0] >= 12 and bw >= 20:
+        shirt_patch[::6, :] = np.clip(shirt_patch[::6, :].astype(np.int16) + 35, 0, 255).astype(np.uint8)
+    frame[ty1:ty2, tx1:tx2] = shirt_patch
+    return frame
+
+
+def test_tail_convergence_blocks_early_distant_noise_turning_compliant(monkeypatch):
+    monkeypatch.setattr(my_config, "LEN_HISTORY", 10)
+    monkeypatch.setattr(my_config, "VOTING_THREDSHOLD", 6)
+    monkeypatch.setattr(my_config, "VIOLATION_RATIO", 0.6)
+    monkeypatch.setattr(my_config, "HYSTERESIS_MARGIN", 0.2)
+    monkeypatch.setattr(my_config, "LABEL_HOLD_SECONDS", 0.0)
+    monkeypatch.setattr(my_config, "EVENT_TAIL_FRAMES", 4)
+    monkeypatch.setattr(my_config, "EVENT_TAIL_MIN_RATIO", 0.75)
+
+    voting = TemporalVoting()
+    detector = ViolationEventDetector(dedup_seconds=600, stable_seconds=2, min_votes=10, stable_frames=3)
+    start = datetime(2026, 11, 22, 9, 0, tzinfo=timezone.utc)
+    # 6 distant noisy frames -> locked as Non_Uniform/No_Card, then 10 close-up compliant frames.
+    sequence = [("Non_Uniform", "No_Card")] * 6 + [("Uniform", "Card")] * 10
+    events = []
+    for index, (u_lbl, c_lbl) in enumerate(sequence):
+        fr = [result(1, u_lbl, c_lbl)]
+        voting.update(fr)
+        votes = voting.vote(now=100.0 + index)
+        events.extend(detector.process(_person_frame(), fr, votes, start + timedelta(seconds=index)))
+    assert events == []
+
+
+def test_tail_convergence_waits_for_both_to_settle_as_uniform_only(monkeypatch):
+    monkeypatch.setattr(my_config, "LEN_HISTORY", 10)
+    monkeypatch.setattr(my_config, "VOTING_THREDSHOLD", 6)
+    monkeypatch.setattr(my_config, "VIOLATION_RATIO", 0.6)
+    monkeypatch.setattr(my_config, "HYSTERESIS_MARGIN", 0.2)
+    monkeypatch.setattr(my_config, "LABEL_HOLD_SECONDS", 0.0)
+    monkeypatch.setattr(my_config, "EVENT_TAIL_FRAMES", 4)
+    monkeypatch.setattr(my_config, "EVENT_TAIL_MIN_RATIO", 0.75)
+
+    voting = TemporalVoting()
+    detector = ViolationEventDetector(dedup_seconds=600, stable_seconds=2, min_votes=10, stable_frames=3)
+    start = datetime(2026, 11, 22, 9, 0, tzinfo=timezone.utc)
+    # Early frames missed the card -> settled as Non_Uniform + Card (UNIFORM only) once closer.
+    sequence = [("Non_Uniform", "No_Card")] * 6 + [("Non_Uniform", "Card")] * 10
+    events = []
+    for index, (u_lbl, c_lbl) in enumerate(sequence):
+        fr = [result(1, u_lbl, c_lbl)]
+        voting.update(fr)
+        votes = voting.vote(now=100.0 + index)
+        events.extend(detector.process(_person_frame(), fr, votes, start + timedelta(seconds=index)))
+    assert len(events) == 1
+    assert events[0].violation_code == "UNIFORM"
+
+
+def test_reid_suppresses_duplicate_upload_on_track_id_switch(monkeypatch):
+    monkeypatch.setattr(my_config, "EVENT_REID_WINDOW_SECONDS", 20)
+    monkeypatch.setattr(my_config, "EVENT_REID_HIST_THRESHOLD", 0.72)
+    monkeypatch.setattr(my_config, "EVENT_REID_MAX_CENTER_DIST", 0.35)
+
+    detector = ViolationEventDetector(dedup_seconds=600, stable_seconds=2, min_votes=5, stable_frames=3)
+    start = datetime(2026, 11, 22, 9, 0, tzinfo=timezone.utc)
+    bbox1 = (200, 100, 320, 380)
+    bbox2 = (218, 104, 338, 384)
+    frame1 = _person_frame(bbox=bbox1, shirt_bgr=(30, 30, 210), seed=1)
+    frame2 = _person_frame(bbox=bbox2, shirt_bgr=(32, 28, 212), seed=2)
+
+    events = []
+    # Track 1 confirms violation across 4 frames (t=0..3s)
+    for idx in range(4):
+        fr = [result(1, "Non_Uniform", "Card", bbox=bbox1)]
+        votes = {1: _vote("Non_Uniform", "Card", votes=10)}
+        events.extend(detector.process(frame1, fr, votes, start + timedelta(seconds=idx)))
+    assert len(events) == 1
+    assert events[0].track_id == 1
+
+    # Tracker drops track 1 and assigns track 2 to the same nearby red-shirt person at t=5..9s
+    for idx in range(5, 10):
+        fr = [result(2, "Non_Uniform", "Card", bbox=bbox2)]
+        votes = {2: _vote("Non_Uniform", "Card", votes=10)}
+        events.extend(detector.process(frame2, fr, votes, start + timedelta(seconds=idx)))
+    assert len(events) == 1
+    assert (2, "UNIFORM") in detector.last_suppressed_aliases or 2 in detector._reported
+
+
+def test_reid_does_not_suppress_different_person_or_different_shirt(monkeypatch):
+    monkeypatch.setattr(my_config, "EVENT_REID_WINDOW_SECONDS", 20)
+    monkeypatch.setattr(my_config, "EVENT_REID_HIST_THRESHOLD", 0.72)
+    monkeypatch.setattr(my_config, "EVENT_REID_MAX_CENTER_DIST", 0.35)
+
+    # Case 1: Same location shortly after, completely different shirt color -> 2 separate events
+    detector = ViolationEventDetector(dedup_seconds=600, stable_seconds=2, min_votes=5, stable_frames=3)
+    start = datetime(2026, 11, 22, 9, 0, tzinfo=timezone.utc)
+    bbox = (200, 100, 320, 380)
+    red_frame = _person_frame(bbox=bbox, shirt_bgr=(25, 25, 220), seed=3)
+    blue_frame = _person_frame(bbox=bbox, shirt_bgr=(220, 35, 25), seed=4)
+
+    events = []
+    for idx in range(4):
+        events.extend(detector.process(
+            red_frame, [result(1, "Non_Uniform", "Card", bbox=bbox)],
+            {1: _vote("Non_Uniform", "Card", votes=10)}, start + timedelta(seconds=idx),
+        ))
+    for idx in range(5, 9):
+        events.extend(detector.process(
+            blue_frame, [result(2, "Non_Uniform", "Card", bbox=bbox)],
+            {2: _vote("Non_Uniform", "Card", votes=10)}, start + timedelta(seconds=idx),
+        ))
+    assert [e.track_id for e in events] == [1, 2]
+
+    # Case 2: Far away spatial position with similar shirt color -> 2 separate events
+    detector.reset()
+    bbox_left = (40, 100, 150, 360)
+    bbox_right = (460, 100, 570, 360)
+    frame_left = _person_frame(bbox=bbox_left, shirt_bgr=(25, 25, 220), seed=5)
+    frame_right = _person_frame(bbox=bbox_right, shirt_bgr=(25, 25, 220), seed=6)
+    events_spatial = []
+    for idx in range(4):
+        events_spatial.extend(detector.process(
+            frame_left, [result(10, "Uniform", "No_Card", bbox=bbox_left)],
+            {10: _vote("Uniform", "No_Card", votes=10)}, start + timedelta(seconds=idx),
+        ))
+    for idx in range(4):
+        events_spatial.extend(detector.process(
+            frame_right, [result(11, "Uniform", "No_Card", bbox=bbox_right)],
+            {11: _vote("Uniform", "No_Card", votes=10)}, start + timedelta(seconds=idx),
+        ))
+    assert [e.track_id for e in events_spatial] == [10, 11]
+
+
+def test_best_frame_selection_prefers_unclipped_sharp_center_frame():
+    detector = ViolationEventDetector(dedup_seconds=600, stable_seconds=3, min_votes=5, stable_frames=4)
+    start = datetime(2026, 11, 22, 9, 0, tzinfo=timezone.utc)
+    center_bbox = (220, 100, 340, 340)   # unclipped, h_ratio = 0.50
+    edge_bbox = (220, 290, 340, 479)     # bottom-clipped, shifted
+
+    center_frame = _person_frame(bbox=center_bbox, shirt_bgr=(20, 200, 20), seed=7)
+    edge_frame = _person_frame(bbox=edge_bbox, shirt_bgr=(200, 20, 20), seed=8)
+
+    events = []
+    for idx in range(3):
+        events.extend(detector.process(
+            center_frame, [result(1, "Non_Uniform", "No_Card", bbox=center_bbox)],
+            {1: _vote("Non_Uniform", "No_Card", votes=10)}, start + timedelta(seconds=idx),
+        ))
+    # Confirming frame is clipped at bottom edge with red shirt marker
+    events.extend(detector.process(
+        edge_frame, [result(1, "Non_Uniform", "No_Card", bbox=edge_bbox)],
+        {1: _vote("Non_Uniform", "No_Card", votes=10)}, start + timedelta(seconds=3),
+    ))
+    assert len(events) == 1
+    # Best crop came from the unclipped green-shirt center frames, not the edge-clipped red frame
+    crop = events[0].crop
+    mean_bgr = crop.mean(axis=(0, 1))
+    assert mean_bgr[1] > mean_bgr[2]
+
+
+def test_commit_track_freezes_labels_after_violation_sent():
+    voting = TemporalVoting()
+    feed(voting, [[result(1, "Non_Uniform", "No_Card")]] * 6, now=10.0)
+    voting.commit_track(1, "Non_Uniform", "No_Card", 0.88, 0.92)
+
+    # Even if later edge frames look compliant, the committed label stays locked for UI consistency
+    votes = feed(voting, [[result(1, "Uniform", "Card")]] * 10, now=20.0)
+    assert votes[1].uniform_label == "Non_Uniform"
+    assert votes[1].card_label == "No_Card"
+    assert votes[1].is_converged is True
+
+    # Removing the missing track also cleans up committed_state
+    feed(voting, [[]] * 3, now=25.0)
+    assert 1 not in voting.committed_state
+
+
+def test_app_process_frame_commits_track_and_preserves_reported_on_live_reset(monkeypatch):
+    import queue
+    import threading
+    from desktop.app import App
+
+    monkeypatch.setattr(my_config, "LEN_HISTORY", 10)
+    monkeypatch.setattr(my_config, "VOTING_THREDSHOLD", 5)
+    monkeypatch.setattr(my_config, "VIOLATION_RATIO", 0.6)
+    monkeypatch.setattr(my_config, "HYSTERESIS_MARGIN", 0.2)
+    monkeypatch.setattr(my_config, "LABEL_HOLD_SECONDS", 0.0)
+    monkeypatch.setattr(my_config, "EVENT_STABLE_SECONDS", 0)
+    monkeypatch.setattr(my_config, "EVENT_MIN_VOTES", 5)
+
+    app = object.__new__(App)
+    app._state_lock = threading.Lock()
+    app.voting = TemporalVoting()
+    app.event_detector = ViolationEventDetector(dedup_seconds=600, stable_seconds=0, min_votes=5)
+    app.params = {"API_URL": "", "CAMERA_CODE": "", "CAMERA_NAME": "Cam Test"}
+    app.camera_info = None
+    app.recording_enabled = False
+    app.recording_note = "disabled"
+    app.alert_queue = queue.Queue(maxsize=50)
+    app.is_running = True
+
+    class _IdentityBrightness:
+        def apply(self, frame):
+            return frame
+
+        def reset(self):
+            pass
+
+    class _StubPipeline:
+        def __init__(self):
+            self.u = "Non_Uniform"
+            self.c = "Card"
+
+        def run(self, frame):
+            return [result(7, self.u, self.c, bbox=(200, 100, 320, 380))]
+
+    app.brightness = _IdentityBrightness()
+    app.pipeline = _StubPipeline()
+    frame = _person_frame(bbox=(200, 100, 320, 380), shirt_bgr=(30, 30, 210), seed=11)
+
+    for _ in range(5):
+        _, rv = app.process_frame(frame)
+    assert app.alert_queue.qsize() == 1
+    assert 7 in app.voting.committed_state
+    assert rv[7].uniform_label == "Non_Uniform" and rv[7].card_label == "Card"
+
+    # Even if later frames look compliant, Desktop UI voting stays locked to the committed violation
+    app.pipeline.u = "Uniform"
+    for _ in range(5):
+        _, rv = app.process_frame(frame)
+    assert rv[7].uniform_label == "Non_Uniform"
+    assert app.alert_queue.qsize() == 1
+
+    # Resetting state while live preserves already-reported memory so track 7 is not re-sent
+    app.reset_state(keep_reported=app.is_running)
+    app.pipeline.u = "Non_Uniform"
+    for _ in range(5):
+        app.process_frame(frame)
+    assert app.alert_queue.qsize() == 1

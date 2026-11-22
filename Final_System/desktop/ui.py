@@ -1299,9 +1299,13 @@ class CampusMonitorUI:
             c_status_txt = "Đeo thẻ" if c_lbl == "Card" else ("Không đeo thẻ" if c_lbl == "No_Card" else "Đang chờ...")
 
             # Decide row highlight tag & api status
-            if u_lbl == "Non_Uniform" or c_lbl == "No_Card":
+            existing_api_status = self._track_api_status.get(track_id)
+            if existing_api_status:
                 row_tag = "violate"
-                api_status_txt = self._track_api_status.get(track_id, "Phát hiện vi phạm (Đang xếp hàng)")
+                api_status_txt = existing_api_status
+            elif u_lbl == "Non_Uniform" or c_lbl == "No_Card":
+                row_tag = "violate"
+                api_status_txt = "Đang xác nhận ổn định..."
             elif u_lbl == "Uniform" and c_lbl == "Card":
                 row_tag = "ok"
                 api_status_txt = "Đúng tác phong (Không gửi)"

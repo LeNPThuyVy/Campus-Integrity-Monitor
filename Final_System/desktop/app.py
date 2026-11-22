@@ -131,7 +131,7 @@ class App:
         """Resets all parameters to standard defaults and saves to config.json."""
         defaults = self.default_parameters()
         self.save_parameters(defaults)
-        self.reset_state()
+        self.reset_state(keep_reported=self.is_running)
         return self.params
 
     def load_parameters(self) -> dict:
@@ -400,6 +400,15 @@ class App:
     # AI Pipeline Processing
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _labels_for_violation_code(violation_code: str) -> tuple[str, str]:
+        mapping = {
+            "UNIFORM": ("Non_Uniform", "Card"),
+            "NO_CARD": ("Uniform", "No_Card"),
+            "BOTH": ("Non_Uniform", "No_Card"),
+        }
+        return mapping.get(violation_code, ("Non_Uniform", "No_Card"))
+
     def process_frame(self, frame):
         """
         Runs the detection + classification pipeline on a single frame,
@@ -412,8 +421,25 @@ class App:
             results = self.pipeline.run(frame=ai_frame)
             self.voting.update(results)
             results_voting = self.voting.vote()
-            now = datetime.now().astimezone().replace(microsecond=0)
+            now = datetime.now().astimezone()
             events = self.event_detector.process(frame, results, results_voting, now)
+            committed_any = False
+            for event in events:
+                u_lbl, c_lbl = self._labels_for_violation_code(event.violation_code)
+                self.voting.commit_track(
+                    event.track_id,
+                    u_lbl,
+                    c_lbl,
+                    event.uniform_confidence,
+                    event.card_confidence,
+                )
+                committed_any = True
+            for alias_tid, v_code in getattr(self.event_detector, "last_suppressed_aliases", ()):
+                u_lbl, c_lbl = self._labels_for_violation_code(v_code)
+                self.voting.commit_track(alias_tid, u_lbl, c_lbl)
+                committed_any = True
+            if committed_any:
+                results_voting = self.voting.vote()
         for event in events:
             self._record_event(event)
         return results, results_voting
@@ -441,11 +467,11 @@ class App:
     # Statistics
     # ------------------------------------------------------------------
 
-    def reset_state(self) -> None:
+    def reset_state(self, keep_reported: bool = False) -> None:
         """Clears all temporal voting history (called on UI reset)."""
         with self._state_lock:
             self.voting.reset()
-            self.event_detector.reset()
+            self.event_detector.reset(keep_reported=keep_reported)
             self.brightness.reset()
 
     @staticmethod
