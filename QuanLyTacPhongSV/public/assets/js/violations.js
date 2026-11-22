@@ -772,7 +772,168 @@
     }
   });
 
+  // ---------------------------------------------------------------- Xóa / Reset Vi Phạm Theo Học Kỳ (ST-16, ST-17)
+  const resetModal = document.getElementById('reset-violations-modal');
+  const resetForm = document.getElementById('reset-violations-form');
+  const resetInput = document.getElementById('reset-password-input');
+  const resetError = document.getElementById('reset-password-error');
+  const resetSemesterSelect = document.getElementById('reset-semester-select');
+  const resetCountText = document.getElementById('reset-semester-count-text');
+  let availableSemesters = [];
 
+  function updateResetCountText() {
+    if (!resetSemesterSelect || !resetCountText) return;
+    const val = resetSemesterSelect.value;
+    if (!val) {
+      resetCountText.innerHTML = 'Vui lòng chọn học kỳ cần xóa vi phạm.';
+      return;
+    }
+    const [y, t] = val.split('|');
+    const matched = availableSemesters.find(s => s.nam_hoc === y && String(s.hoc_ky) === String(t));
+    if (matched) {
+      const count = Number(matched.violation_count) || 0;
+      if (count > 0) {
+        resetCountText.innerHTML = `<strong>${matched.ten_hk}</strong> hiện có <strong class="text-error">${count.toLocaleString('vi-VN')} bản ghi</strong> vi phạm sinh viên sẽ bị xóa khỏi hệ thống.`;
+      } else {
+        resetCountText.innerHTML = `<strong>${matched.ten_hk}</strong> hiện không có bản ghi vi phạm sinh viên nào.`;
+      }
+    }
+  }
+
+  async function loadResetSemesters() {
+    if (!resetSemesterSelect) return;
+    resetSemesterSelect.innerHTML = '<option value="">Đang tải danh sách học kỳ...</option>';
+    if (resetCountText) resetCountText.innerHTML = 'Đang đếm số bản ghi vi phạm...';
+    try {
+      const resp = await fetch('api/students.php?action=semesters', { credentials: 'same-origin' });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => null);
+        throw new Error(err?.error || 'Không thể tải danh sách học kỳ.');
+      }
+      const data = await resp.json();
+      availableSemesters = data.semesters || [];
+      resetSemesterSelect.innerHTML = '';
+      if (!availableSemesters.length) {
+        resetSemesterSelect.innerHTML = '<option value="">Chưa có học kỳ nào được khai báo</option>';
+        if (resetCountText) resetCountText.innerHTML = 'Chưa có học kỳ nào trong CSDL.';
+        return;
+      }
+      let selectedVal = '';
+      availableSemesters.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = `${s.nam_hoc}|${s.hoc_ky}`;
+        opt.textContent = `${s.ten_hk} (${s.violation_count} vi phạm)${s.is_current ? ' [Học kỳ hiện tại]' : ''}`;
+        if (s.is_current || !selectedVal) {
+          opt.selected = true;
+          selectedVal = opt.value;
+        }
+        resetSemesterSelect.appendChild(opt);
+      });
+      updateResetCountText();
+    } catch (e) {
+      resetSemesterSelect.innerHTML = '<option value="">Lỗi tải học kỳ</option>';
+      if (resetCountText) resetCountText.innerHTML = `<span class="text-error">${e.message}</span>`;
+    }
+  }
+
+  function openResetModal() {
+    if (!resetModal) return;
+    resetModal.classList.remove('hidden');
+    resetModal.classList.add('flex');
+    if (resetInput) {
+      resetInput.value = '';
+      setTimeout(() => resetInput.focus(), 100);
+    }
+    if (resetError) {
+      resetError.textContent = '';
+      resetError.classList.add('hidden');
+    }
+    loadResetSemesters();
+  }
+
+  function closeResetModal() {
+    if (!resetModal) return;
+    resetModal.classList.remove('flex');
+    resetModal.classList.add('hidden');
+    if (resetInput) resetInput.value = '';
+    if (resetError) {
+      resetError.textContent = '';
+      resetError.classList.add('hidden');
+    }
+  }
+
+  resetSemesterSelect?.addEventListener('change', updateResetCountText);
+  document.getElementById('open-reset-btn')?.addEventListener('click', openResetModal);
+  document.getElementById('close-reset-modal-btn')?.addEventListener('click', closeResetModal);
+  document.getElementById('cancel-reset-btn')?.addEventListener('click', closeResetModal);
+  document.getElementById('reset-modal-backdrop')?.addEventListener('click', closeResetModal);
+
+  document.getElementById('toggle-reset-password-btn')?.addEventListener('click', () => {
+    if (!resetInput) return;
+    const isPass = resetInput.type === 'password';
+    resetInput.type = isPass ? 'text' : 'password';
+    const icon = document.getElementById('toggle-reset-password-icon');
+    if (icon) icon.textContent = isPass ? 'visibility_off' : 'visibility';
+  });
+
+  resetForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pass = resetInput?.value || '';
+    if (!pass) {
+      resetError.textContent = 'Vui lòng nhập mật mã xác nhận.';
+      resetError.classList.remove('hidden');
+      return;
+    }
+
+    const semVal = resetSemesterSelect?.value || '';
+    if (!semVal) {
+      resetError.textContent = 'Vui lòng chọn học kỳ cần xóa.';
+      resetError.classList.remove('hidden');
+      return;
+    }
+
+    const [namHoc, hocKy] = semVal.split('|');
+    const confirmBtn = document.getElementById('confirm-reset-btn');
+    CIM.setBusy(confirmBtn, true);
+    resetError.classList.add('hidden');
+    const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+
+    try {
+      const includeCamera = document.getElementById('reset-include-camera-check')?.checked || false;
+      const resp = await fetch('api/students.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          action: 'reset-violations',
+          nam_hoc: namHoc,
+          hoc_ky: Number(hocKy),
+          reset_password: pass,
+          include_camera_records: includeCamera,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Mật mã bảo mật không chính xác.');
+      }
+
+      if (includeCamera) {
+        const kept = data.kept_camera_records_with_evidence
+          ? ` Giữ lại ${data.kept_camera_records_with_evidence} cảnh báo còn ảnh bằng chứng (sẽ xóa được sau khi ảnh hết hạn).`
+          : '';
+        CIM.toast(`${data.semester}: đã xóa ${data.deleted_student_violations} biên bản và ${data.deleted_camera_records} cảnh báo Camera AI.${kept}`, 'success');
+      } else {
+        CIM.toast(`${data.semester}: đã xóa ${data.deleted_student_violations} biên bản sinh viên vi phạm (giữ nguyên nhật ký Camera AI).`, 'success');
+      }
+      closeResetModal();
+      load();
+    } catch (err) {
+      resetError.textContent = err.message;
+      resetError.classList.remove('hidden');
+    } finally {
+      CIM.setBusy(confirmBtn, false);
+    }
+  });
 
   // ---------------------------------------------------------------- Xóa toàn bộ bản ghi phát hiện (VL-19, VL-20)
   const purgeModal = document.getElementById('purge-camera-modal');

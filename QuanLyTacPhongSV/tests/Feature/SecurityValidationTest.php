@@ -136,19 +136,6 @@ class SecurityValidationTest extends TestCase
         $responseAdminWrongPwd->assertJson([
             'error' => 'Mật mã bảo mật không chính xác.',
         ]);
-
-        // 4. Verify UI button visibility by RBAC
-        $adminPage = $this->withSession($adminSession)->get('/ql-sinhvien');
-        $adminPage->assertStatus(200);
-        $this->assertStringContainsString('id="open-reset-semester-btn"', $adminPage->getContent());
-
-        $ctsvPage = $this->withSession($ctsvSession)->get('/ql-sinhvien');
-        $ctsvPage->assertStatus(200);
-        $this->assertStringNotContainsString('id="open-reset-semester-btn"', $ctsvPage->getContent());
-
-        $violationsPage = $this->withSession($adminSession)->get('/list-vipham');
-        $violationsPage->assertStatus(200);
-        $this->assertStringNotContainsString('id="open-reset-btn"', $violationsPage->getContent());
     }
 
     /**

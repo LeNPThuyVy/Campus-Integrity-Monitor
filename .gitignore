@@ -225,7 +225,13 @@ __pycache__
 # Project custom ignores
 Training/
 task/
+graphify-out/
 Architecture_system.md
+*.pt
+*.bin
+*.safetensors
+wandb/
+mlruns/
 
 # Campus Integrity Monitor - local data and secrets
 .env.local
@@ -242,3 +248,15 @@ Final_System/evaluation/outputs/*
 # Local tools installed by scripts/setup-php-windows.ps1
 /tools/
 Final_System/docs/*
+
+# train_final_version local datasets, raw videos, review queues, runs and zips
+train_final_version/videos_raw/
+train_final_version/data/
+train_final_version/review_queue/
+train_final_version/mining_review/
+train_final_version/runs/
+train_final_version/runs_*/
+train_final_version/exports/
+train_final_version/reports/
+train_final_version/*.zip
+
