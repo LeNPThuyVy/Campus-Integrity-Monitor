@@ -76,7 +76,8 @@ class CimProxyController extends Controller
         $ADMIN = ['ADMIN'];
         $ALL = ['ADMIN', 'CTSV'];
         $listQuery = ['date_from', 'date_to', 'area_id', 'camera_id', 'type_id', 'status', 'source', 'page', 'page_size', 'sort'];
-        $reportQuery = ['period', 'anchor', 'month', 'semester_id', 'date_from', 'date_to', 'area_id', 'camera_id', 'type_id'];
+        $reportQuery = ['period', 'anchor', 'month', 'semester_id', 'academic_year', 'term', 'date_from', 'date_to', 'area_id', 'camera_id', 'type_id'];
+        $analyticsQuery = array_merge($reportQuery, ['staff_count', 'shift', 'alpha', 'max_per_area']);
 
         $routes = [
             'health' => ['GET' => ['/api/v1/health', $ALL, [], false]],
@@ -90,6 +91,7 @@ class CimProxyController extends Controller
             'evidence' => ['GET' => ['/api/v1/violations/{id}/evidence', $ALL, [], true]],
             'report-summary' => ['GET' => ['/api/v1/reports/summary', $ALL, $reportQuery, false]],
             'report-export' => ['GET' => ['/api/v1/reports/export', $ALL, array_merge($reportQuery, ['format']), true]],
+            'analytics-decision-support' => ['GET' => ['/api/v1/analytics/decision-support', $ALL, $analyticsQuery, false]],
             'areas' => [
                 'GET' => ['/api/v1/areas', $ALL, ['include_inactive'], false],
                 'POST' => ['/api/v1/areas', $ADMIN, [], false],
@@ -160,6 +162,10 @@ class CimProxyController extends Controller
 
         if ($route === 'report-export') {
             return $this->handleReportExport($request);
+        }
+
+        if ($route === 'analytics-decision-support') {
+            return $this->handleAnalyticsDecisionSupport($request);
         }
 
         if ($route === 'violation-types') {
@@ -1948,8 +1954,13 @@ class CimProxyController extends Controller
 
             $areaId = filter_var($request->query('area_id'), FILTER_VALIDATE_INT);
             if ($areaId) {
-                $areaNames = [1 => 'Cổng chính', 2 => 'Sân trường', 3 => 'Nhà giữ xe'];
-                $filtersList[] = ['label' => 'Khu vực', 'value' => $areaNames[$areaId] ?? "Khu vực #{$areaId}"];
+                $aStmt = $pdo->prepare("SELECT TEN_KHU_VUC, CONVERT(VARCHAR(MAX), CAST(TEN_KHU_VUC AS VARBINARY(MAX)), 2) as hex FROM KHU_VUC WHERE ID = :id");
+                $aStmt->execute(['id' => $areaId]);
+                $aRow = $aStmt->fetch(\PDO::FETCH_ASSOC);
+                $filtersList[] = [
+                    'label' => 'Khu vực',
+                    'value' => $aRow ? $this->decodeHexUnicode($aRow['hex'] ?? null, $aRow['TEN_KHU_VUC']) : "Khu vực #{$areaId}",
+                ];
             }
 
             $data = [
@@ -2049,14 +2060,28 @@ class CimProxyController extends Controller
                 $filtersList[] = ['label' => 'Loại vi phạm', 'value' => 'Tất cả'];
             }
             if ($areaId) {
-                $areaNames = [1 => 'Cổng chính', 2 => 'Sân trường', 3 => 'Nhà giữ xe'];
+                $aStmt = $pdo->prepare("SELECT TEN_KHU_VUC, CONVERT(VARCHAR(MAX), CAST(TEN_KHU_VUC AS VARBINARY(MAX)), 2) as hex FROM KHU_VUC WHERE ID = :id");
+                $aStmt->execute(['id' => $areaId]);
+                $aRow = $aStmt->fetch(\PDO::FETCH_ASSOC);
                 $filtersList[] = [
                     'label' => 'Khu vực',
-                    'value' => $areaNames[$areaId] ?? "Khu vực #{$areaId}",
+                    'value' => $aRow ? $this->decodeHexUnicode($aRow['hex'] ?? null, $aRow['TEN_KHU_VUC']) : "Khu vực #{$areaId}",
                 ];
             }
 
             if ($format === 'pdf') {
+                try {
+                    $ds = $this->computeDecisionSupportData($pdo, $request, $dateRange);
+                    $summary['decision_support'] = [
+                        'anomalies' => $ds['heatmap']['anomalies'] ?? [],
+                        'dispatch' => $ds['dispatch'] ?? [],
+                        'top_faculties' => array_slice($ds['recidivism']['by_faculty'] ?? [], 0, 3),
+                        'repeat_violation_share_pct' => $ds['recidivism']['repeat_violation_share_pct'] ?? null,
+                    ];
+                } catch (\Throwable) {
+                    // Bỏ qua nếu không tính được decision support bổ sung
+                }
+
                 $payload = [
                     'title' => 'BÁO CÁO GIÁM SÁT TÁC PHONG',
                     'range_label' => $dateRange['label'],
@@ -2135,6 +2160,724 @@ class CimProxyController extends Controller
         } catch (\Throwable $e) {
             return response()->json(['error' => 'Lỗi xuất báo cáo: ' . $e->getMessage()], 500);
         }
+    }
+
+    protected function handleAnalyticsDecisionSupport(Request $request): Response
+    {
+        try {
+            $pdo = $this->getPdo();
+            $dateRange = $this->resolveDateRange($request, 'month');
+            $data = $this->computeDecisionSupportData($pdo, $request, $dateRange);
+
+            return response()->json([
+                'status' => 'success',
+                'data' => $data,
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json(['error' => 'Lỗi phân tích & tối ưu điều phối: ' . $e->getMessage()], 500);
+        }
+    }
+
+    protected function computeDecisionSupportData(\PDO $pdo, Request $request, array $dateRange): array
+    {
+        $dateFrom = $dateRange['date_from'];
+        $dateTo = $dateRange['date_to'];
+        $areaId = filter_var($request->query('area_id'), FILTER_VALIDATE_INT);
+        $typeId = filter_var($request->query('type_id'), FILTER_VALIDATE_INT);
+
+        $staffCount = filter_var($request->query('staff_count'), FILTER_VALIDATE_INT);
+        $staffCount = $staffCount !== false ? max(1, min(30, $staffCount)) : 5;
+
+        $shift = (string)$request->query('shift', 'all');
+        $shifts = [
+            'all' => [0, 23, 'Cả ngày'],
+            'morning' => [6, 11, 'Ca sáng (06:00–11:59)'],
+            'afternoon' => [12, 17, 'Ca chiều (12:00–17:59)'],
+            'evening' => [18, 22, 'Ca tối (18:00–22:59)'],
+        ];
+        if (!isset($shifts[$shift])) {
+            $shift = 'all';
+        }
+        [$shiftStart, $shiftEnd, $shiftLabel] = $shifts[$shift];
+
+        $alphaRaw = filter_var($request->query('alpha'), FILTER_VALIDATE_FLOAT);
+        $alpha = $alphaRaw !== false ? max(0.1, min(0.95, (float)$alphaRaw)) : 0.65;
+
+        $maxPerAreaRaw = filter_var($request->query('max_per_area'), FILTER_VALIDATE_INT);
+        $maxPerArea = $maxPerAreaRaw !== false ? max(1, min(10, $maxPerAreaRaw)) : 3;
+
+        // 1. Active areas
+        $areasMap = [];
+        try {
+            $aStmt = $pdo->query("SELECT ID, TEN_KHU_VUC, CONVERT(VARCHAR(MAX), CAST(TEN_KHU_VUC AS VARBINARY(MAX)), 2) AS hex FROM KHU_VUC WHERE DANG_SU_DUNG = 1 ORDER BY ID");
+            while ($ar = $aStmt->fetch(\PDO::FETCH_ASSOC)) {
+                $aid = (int)$ar['ID'];
+                $areasMap[$aid] = $this->decodeHexUnicode($ar['hex'] ?? null, $ar['TEN_KHU_VUC']);
+            }
+        } catch (\Throwable) {
+        }
+
+        // 2. Area x Hour and Weekday x Hour from CT_VIPHAM + PHAT_HIEN_VIPHAM
+        $areaHourCounts = [];
+        $wdHourCounts = [];
+
+        // 2a. CT_VIPHAM
+        $ctWhere = ['cv.NGAY_VIPHAM >= :df1', 'cv.NGAY_VIPHAM <= :dt1'];
+        $ctParams = ['df1' => $dateFrom, 'dt1' => $dateTo];
+        if ($areaId) {
+            $ctWhere[] = 'cv.KHU_VUC_ID = :area1';
+            $ctParams['area1'] = $areaId;
+        }
+        if ($typeId) {
+            $ctWhere[] = 'cv.ID_LOI = :type1';
+            $ctParams['type1'] = $typeId;
+        }
+        $ctWhereSql = ' WHERE ' . implode(' AND ', $ctWhere);
+
+        try {
+            $sqlCtArea = "SELECT COALESCE(k.ID, 0) AS area_id,
+                                 COALESCE(k.TEN_KHU_VUC, N'Khu vực chung') AS area_name,
+                                 CONVERT(VARCHAR(MAX), CAST(COALESCE(k.TEN_KHU_VUC, N'Khu vực chung') AS VARBINARY(MAX)), 2) AS area_hex,
+                                 DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2)))) AS gio,
+                                 COUNT(*) AS cnt
+                          FROM CT_VIPHAM cv
+                          LEFT JOIN KHU_VUC k ON cv.KHU_VUC_ID = k.ID
+                          {$ctWhereSql}
+                          GROUP BY COALESCE(k.ID, 0), COALESCE(k.TEN_KHU_VUC, N'Khu vực chung'),
+                                   DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2))))";
+            $stmtCtArea = $pdo->prepare($sqlCtArea);
+            $stmtCtArea->execute($ctParams);
+            while ($r = $stmtCtArea->fetch(\PDO::FETCH_ASSOC)) {
+                $aid = (int)$r['area_id'];
+                $h = (int)$r['gio'];
+                $cnt = (int)$r['cnt'];
+                if (!isset($areasMap[$aid])) {
+                    $areasMap[$aid] = $this->decodeHexUnicode($r['area_hex'] ?? null, $r['area_name'] ?: 'Khu vực chung');
+                }
+                $areaHourCounts[$aid][$h] = ($areaHourCounts[$aid][$h] ?? 0) + $cnt;
+            }
+
+            $sqlCtWd = "SELECT ((DATEDIFF(DAY, '19000101', cv.NGAY_VIPHAM) % 7) + 1) AS thu,
+                               DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2)))) AS gio,
+                               COUNT(*) AS cnt
+                        FROM CT_VIPHAM cv
+                        {$ctWhereSql}
+                        GROUP BY ((DATEDIFF(DAY, '19000101', cv.NGAY_VIPHAM) % 7) + 1),
+                                 DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2))))";
+            $stmtCtWd = $pdo->prepare($sqlCtWd);
+            $stmtCtWd->execute($ctParams);
+            while ($r = $stmtCtWd->fetch(\PDO::FETCH_ASSOC)) {
+                $wd = (int)$r['thu'];
+                $h = (int)$r['gio'];
+                $wdHourCounts[$wd][$h] = ($wdHourCounts[$wd][$h] ?? 0) + (int)$r['cnt'];
+            }
+        } catch (\Throwable) {
+        }
+
+        // 2b. PHAT_HIEN_VIPHAM (Camera AI)
+        $camWhere = ['CAST(pv.THOI_DIEM AS DATE) >= :df2', 'CAST(pv.THOI_DIEM AS DATE) <= :dt2'];
+        $camParams = ['df2' => $dateFrom, 'dt2' => $dateTo];
+        if ($areaId) {
+            $camWhere[] = 'c.KHU_VUC_ID = :area2';
+            $camParams['area2'] = $areaId;
+        }
+        if ($typeId) {
+            $camWhere[] = 'pv.LOI_ID = :type2';
+            $camParams['type2'] = $typeId;
+        }
+        $camWhereSql = ' WHERE ' . implode(' AND ', $camWhere);
+
+        try {
+            $sqlCamArea = "SELECT COALESCE(k.ID, 0) AS area_id,
+                                  COALESCE(k.TEN_KHU_VUC, N'Khu vực chung') AS area_name,
+                                  CONVERT(VARCHAR(MAX), CAST(COALESCE(k.TEN_KHU_VUC, N'Khu vực chung') AS VARBINARY(MAX)), 2) AS area_hex,
+                                  DATEPART(HOUR, pv.THOI_DIEM) AS gio,
+                                  COUNT(*) AS cnt
+                           FROM PHAT_HIEN_VIPHAM pv
+                           LEFT JOIN ANH_VIPHAM av ON av.PHAT_HIEN_ID = pv.ID
+                           LEFT JOIN CAMERA c ON c.ID = av.CAMERA_ID
+                           LEFT JOIN KHU_VUC k ON k.ID = c.KHU_VUC_ID
+                           {$camWhereSql}
+                           GROUP BY COALESCE(k.ID, 0), COALESCE(k.TEN_KHU_VUC, N'Khu vực chung'), DATEPART(HOUR, pv.THOI_DIEM)";
+            $stmtCamArea = $pdo->prepare($sqlCamArea);
+            $stmtCamArea->execute($camParams);
+            while ($r = $stmtCamArea->fetch(\PDO::FETCH_ASSOC)) {
+                $aid = (int)$r['area_id'];
+                $h = (int)$r['gio'];
+                $cnt = (int)$r['cnt'];
+                if (!isset($areasMap[$aid])) {
+                    $areasMap[$aid] = $this->decodeHexUnicode($r['area_hex'] ?? null, $r['area_name'] ?: 'Khu vực chung');
+                }
+                $areaHourCounts[$aid][$h] = ($areaHourCounts[$aid][$h] ?? 0) + $cnt;
+            }
+
+            $sqlCamWd = "SELECT ((DATEDIFF(DAY, '19000101', pv.THOI_DIEM) % 7) + 1) AS thu,
+                                DATEPART(HOUR, pv.THOI_DIEM) AS gio,
+                                COUNT(*) AS cnt
+                         FROM PHAT_HIEN_VIPHAM pv
+                         LEFT JOIN ANH_VIPHAM av ON av.PHAT_HIEN_ID = pv.ID
+                         LEFT JOIN CAMERA c ON c.ID = av.CAMERA_ID
+                         {$camWhereSql}
+                         GROUP BY ((DATEDIFF(DAY, '19000101', pv.THOI_DIEM) % 7) + 1), DATEPART(HOUR, pv.THOI_DIEM)";
+            $stmtCamWd = $pdo->prepare($sqlCamWd);
+            $stmtCamWd->execute($camParams);
+            while ($r = $stmtCamWd->fetch(\PDO::FETCH_ASSOC)) {
+                $wd = (int)$r['thu'];
+                $h = (int)$r['gio'];
+                $wdHourCounts[$wd][$h] = ($wdHourCounts[$wd][$h] ?? 0) + (int)$r['cnt'];
+            }
+        } catch (\Throwable) {
+        }
+
+        // Remove area_id=0 if it has 0 events
+        if (isset($areasMap[0]) && empty($areaHourCounts[0])) {
+            unset($areasMap[0]);
+        }
+
+        // 3. Build Spatio-temporal Heatmap (06h..18h)
+        $activeHours = range(6, 18);
+        $zThreshold = 1.5;
+        $totalEvents = 0;
+        $areaTotals = [];
+        foreach ($areasMap as $aid => $aName) {
+            $sumA = 0;
+            foreach (($areaHourCounts[$aid] ?? []) as $cnt) {
+                $sumA += $cnt;
+            }
+            $areaTotals[$aid] = $sumA;
+            $totalEvents += $sumA;
+        }
+        $sortedAreaIds = array_keys($areasMap);
+        usort($sortedAreaIds, static function (int $a, int $b) use ($areaTotals): int {
+            $cmp = ($areaTotals[$b] ?? 0) <=> ($areaTotals[$a] ?? 0);
+            return $cmp !== 0 ? $cmp : ($a <=> $b);
+        });
+
+        $cellValues = [];
+        foreach ($sortedAreaIds as $aid) {
+            foreach ($activeHours as $h) {
+                $cellValues[] = $areaHourCounts[$aid][$h] ?? 0;
+            }
+        }
+        $nCells = count($cellValues);
+        $meanCell = $nCells > 0 ? array_sum($cellValues) / $nCells : 0.0;
+        $varCell = 0.0;
+        if ($nCells > 0) {
+            foreach ($cellValues as $v) {
+                $varCell += ($v - $meanCell) ** 2;
+            }
+            $varCell /= $nCells;
+        }
+        $stdCell = sqrt($varCell);
+
+        $areaRows = [];
+        $anomalies = [];
+        $maxCell = 0;
+        foreach ($sortedAreaIds as $aid) {
+            $cells = [];
+            foreach ($activeHours as $h) {
+                $cnt = $areaHourCounts[$aid][$h] ?? 0;
+                if ($cnt > $maxCell) {
+                    $maxCell = $cnt;
+                }
+                $z = $stdCell > 1e-9 ? ($cnt - $meanCell) / $stdCell : 0.0;
+                $isAnom = ($cnt >= 2 && $z >= $zThreshold);
+                $pct = $totalEvents > 0 ? round($cnt / $totalEvents * 100, 1) : 0.0;
+                $cells[] = [
+                    'hour' => $h,
+                    'label' => sprintf('%02d:00–%02d:59', $h, $h),
+                    'count' => $cnt,
+                    'pct_of_total' => $pct,
+                    'z_score' => round($z, 2),
+                    'is_anomaly' => $isAnom,
+                ];
+                if ($isAnom) {
+                    $anomalies[] = [
+                        'area_id' => $aid,
+                        'area_name' => $areasMap[$aid],
+                        'hour' => $h,
+                        'hour_label' => sprintf('%02d:00–%02d:59', $h, $h),
+                        'count' => $cnt,
+                        'pct_of_total' => $pct,
+                        'z_score' => round($z, 2),
+                    ];
+                }
+            }
+            $areaRows[] = [
+                'area_id' => $aid,
+                'area_name' => $areasMap[$aid],
+                'total' => $areaTotals[$aid] ?? 0,
+                'cells' => $cells,
+            ];
+        }
+        usort($anomalies, static function (array $a, array $b): int {
+            $c = $b['count'] <=> $a['count'];
+            return $c !== 0 ? $c : ($b['z_score'] <=> $a['z_score']);
+        });
+
+        $weekdayNames = [1 => 'Thứ 2', 2 => 'Thứ 3', 3 => 'Thứ 4', 4 => 'Thứ 5', 5 => 'Thứ 6', 6 => 'Thứ 7', 7 => 'Chủ nhật'];
+        $wdValues = [];
+        for ($wd = 1; $wd <= 7; $wd++) {
+            foreach ($activeHours as $h) {
+                $wdValues[] = $wdHourCounts[$wd][$h] ?? 0;
+            }
+        }
+        $wdMean = count($wdValues) > 0 ? array_sum($wdValues) / count($wdValues) : 0.0;
+        $wdVar = 0.0;
+        if (count($wdValues) > 0) {
+            foreach ($wdValues as $v) {
+                $wdVar += ($v - $wdMean) ** 2;
+            }
+            $wdVar /= count($wdValues);
+        }
+        $wdStd = sqrt($wdVar);
+        $weekdayRows = [];
+        $maxWdCell = 0;
+        for ($wd = 1; $wd <= 7; $wd++) {
+            $cells = [];
+            $wdTotal = array_sum($wdHourCounts[$wd] ?? []);
+            foreach ($activeHours as $h) {
+                $cnt = $wdHourCounts[$wd][$h] ?? 0;
+                if ($cnt > $maxWdCell) {
+                    $maxWdCell = $cnt;
+                }
+                $z = $wdStd > 1e-9 ? ($cnt - $wdMean) / $wdStd : 0.0;
+                $cells[] = [
+                    'hour' => $h,
+                    'label' => sprintf('%02d:00–%02d:59', $h, $h),
+                    'count' => $cnt,
+                    'pct_of_total' => $totalEvents > 0 ? round($cnt / $totalEvents * 100, 1) : 0.0,
+                    'z_score' => round($z, 2),
+                    'is_anomaly' => ($cnt >= 2 && $z >= $zThreshold),
+                ];
+            }
+            $weekdayRows[] = [
+                'weekday' => $wd,
+                'weekday_name' => $weekdayNames[$wd],
+                'total' => $wdTotal,
+                'cells' => $cells,
+            ];
+        }
+
+        $heatmap = [
+            'hours' => $activeHours,
+            'hour_labels' => array_map(static fn(int $h): string => sprintf('%02dh', $h), $activeHours),
+            'total' => $totalEvents,
+            'max_cell' => $maxCell,
+            'max_weekday_cell' => $maxWdCell,
+            'mean_cell' => round($meanCell, 2),
+            'std_cell' => round($stdCell, 2),
+            'z_threshold' => $zThreshold,
+            'anomaly_count' => count($anomalies),
+            'anomalies' => array_slice($anomalies, 0, 8),
+            'area_x_hour' => $areaRows,
+            'weekday_x_hour' => $weekdayRows,
+        ];
+
+        // 4. Prescriptive Red-Flag Dispatch Optimization (Marginal-Gain Greedy)
+        $shiftCounts = [];
+        $shiftTotal = 0;
+        foreach ($areasMap as $aid => $aName) {
+            $s = 0;
+            foreach (($areaHourCounts[$aid] ?? []) as $h => $cnt) {
+                if ($h >= $shiftStart && $h <= $shiftEnd) {
+                    $s += $cnt;
+                }
+            }
+            $shiftCounts[$aid] = $s;
+            $shiftTotal += $s;
+        }
+
+        $areaIdsAll = array_keys($areasMap);
+        $allocUni = array_fill_keys($areaIdsAll, 0);
+        if (count($areaIdsAll) > 0) {
+            $orderedIds = $areaIdsAll;
+            sort($orderedIds);
+            $remUni = min($staffCount, count($orderedIds) * $maxPerArea);
+            $idx = 0;
+            while ($remUni > 0) {
+                $aid = $orderedIds[$idx % count($orderedIds)];
+                if ($allocUni[$aid] < $maxPerArea) {
+                    $allocUni[$aid]++;
+                    $remUni--;
+                }
+                $idx++;
+            }
+        }
+
+        $allocOpt = array_fill_keys($areaIdsAll, 0);
+        $hasDispatchData = ($shiftTotal > 0 && count($areaIdsAll) > 0);
+        if ($hasDispatchData) {
+            for ($step = 0; $step < $staffCount; $step++) {
+                $bestAid = null;
+                $bestGain = 0.0;
+                foreach ($areaIdsAll as $aid) {
+                    $na = $allocOpt[$aid];
+                    if ($na >= $maxPerArea) {
+                        continue;
+                    }
+                    $gain = (float)$shiftCounts[$aid] * $alpha * ((1.0 - $alpha) ** $na);
+                    if ($gain > $bestGain + 1e-12) {
+                        $bestGain = $gain;
+                        $bestAid = $aid;
+                    } elseif ($bestAid !== null && abs($gain - $bestGain) <= 1e-12 && $gain > 0) {
+                        if ($shiftCounts[$aid] > $shiftCounts[$bestAid] || ($shiftCounts[$aid] === $shiftCounts[$bestAid] && $aid < $bestAid)) {
+                            $bestAid = $aid;
+                        }
+                    }
+                }
+                if ($bestAid === null || $bestGain <= 0.0) {
+                    break;
+                }
+                $allocOpt[$bestAid]++;
+            }
+        } else {
+            $allocOpt = $allocUni;
+        }
+
+        $covProb = static fn(int $n): float => $n > 0 ? (1.0 - ((1.0 - $alpha) ** $n)) : 0.0;
+        $expectedOpt = 0.0;
+        foreach ($areaIdsAll as $aid) {
+            $expectedOpt += $shiftCounts[$aid] * $covProb($allocOpt[$aid]);
+        }
+        $expectedUni = 0.0;
+        $nAreas = count($areaIdsAll);
+        if ($nAreas > 0) {
+            $kEff = min($staffCount, $nAreas * $maxPerArea);
+            $q = intdiv($kEff, $nAreas);
+            $r = $kEff % $nAreas;
+            $pUni = (($nAreas - $r) / $nAreas) * $covProb($q) + ($r / $nAreas) * $covProb($q + 1);
+            $expectedUni = $shiftTotal * $pUni;
+        }
+        $covPctOpt = $shiftTotal > 0 ? round($expectedOpt / $shiftTotal * 100, 1) : 0.0;
+        $covPctUni = $shiftTotal > 0 ? round($expectedUni / $shiftTotal * 100, 1) : 0.0;
+        $liftPp = round($covPctOpt - $covPctUni, 1);
+        $relGain = $expectedUni > 1e-9 ? round(($expectedOpt - $expectedUni) / $expectedUni * 100, 1) : 0.0;
+
+        $sortedDispatchIds = $areaIdsAll;
+        usort($sortedDispatchIds, static function (int $a, int $b) use ($allocOpt, $shiftCounts): int {
+            $c1 = $allocOpt[$b] <=> $allocOpt[$a];
+            if ($c1 !== 0) {
+                return $c1;
+            }
+            $c2 = $shiftCounts[$b] <=> $shiftCounts[$a];
+            return $c2 !== 0 ? $c2 : ($a <=> $b);
+        });
+
+        $dispatchItems = [];
+        foreach ($sortedDispatchIds as $aid) {
+            $cnt = $shiftCounts[$aid];
+            $share = $shiftTotal > 0 ? round($cnt / $shiftTotal * 100, 1) : 0.0;
+            $recStaff = $allocOpt[$aid];
+            $uniStaff = $allocUni[$aid];
+
+            $hMap = [];
+            foreach (($areaHourCounts[$aid] ?? []) as $h => $c) {
+                if ($h >= $shiftStart && $h <= $shiftEnd && $c > 0) {
+                    $hMap[$h] = $c;
+                }
+            }
+            arsort($hMap);
+            $peakHours = [];
+            foreach (array_slice($hMap, 0, 2, true) as $h => $c) {
+                $peakHours[] = sprintf('%02d:00–%02d:59 (%d)', $h, $h, $c);
+            }
+
+            if (!$hasDispatchData) {
+                $priority = 'BINH_THUONG';
+            } elseif ($share >= 25.0 || $recStaff >= 2) {
+                $priority = 'CAO';
+            } elseif ($share >= 10.0 || $recStaff === 1) {
+                $priority = 'TRUNG_BINH';
+            } else {
+                $priority = 'THAP';
+            }
+
+            $dispatchItems[] = [
+                'area_id' => $aid,
+                'area_name' => $areasMap[$aid],
+                'violation_count' => $cnt,
+                'share_pct' => $share,
+                'peak_hours' => $peakHours,
+                'recommended_staff' => $recStaff,
+                'uniform_staff' => $uniStaff,
+                'expected_covered' => round($cnt * $covProb($recStaff), 2),
+                'area_coverage_pct' => round($covProb($recStaff) * 100, 1),
+                'priority' => $priority,
+            ];
+        }
+
+        if ($hasDispatchData) {
+            $posts = [];
+            foreach ($dispatchItems as $it) {
+                if ($it['recommended_staff'] > 0) {
+                    $posts[] = "{$it['area_name']} ({$it['recommended_staff']} người)";
+                }
+            }
+            $postsStr = $posts ? implode(', ', $posts) : 'chưa phân bổ';
+            $recText = sprintf(
+                'Với %d thành viên Đội Cờ Đỏ trong %s, mô hình đề xuất bố trí tại: %s. Độ phủ vi phạm kỳ vọng đạt %.1f%% (%.1f/%d lượt), cao hơn +%.1f điểm %% (+%.1f%% hiệu quả tương đối) so với phân bổ đều (%.1f%%).',
+                $staffCount,
+                mb_strtolower($shiftLabel, 'UTF-8'),
+                $postsStr,
+                $covPctOpt,
+                $expectedOpt,
+                $shiftTotal,
+                $liftPp,
+                $relGain,
+                $covPctUni
+            );
+        } else {
+            $recText = sprintf(
+                'Chưa có dữ liệu vi phạm trong %s thuộc kỳ lọc — hệ thống áp dụng phương án trực tuần tra đều mặc định (%d thành viên).',
+                mb_strtolower($shiftLabel, 'UTF-8'),
+                $staffCount
+            );
+        }
+
+        $dispatch = [
+            'has_data' => $hasDispatchData,
+            'shift' => $shift,
+            'shift_label' => $shiftLabel,
+            'total_staff' => $staffCount,
+            'allocated_staff' => array_sum($allocOpt),
+            'alpha' => $alpha,
+            'max_per_area' => $maxPerArea,
+            'total_violations' => $shiftTotal,
+            'expected_covered_opt' => round($expectedOpt, 2),
+            'expected_covered_uniform' => round($expectedUni, 2),
+            'coverage_pct_opt' => $covPctOpt,
+            'coverage_pct_uniform' => $covPctUni,
+            'coverage_lift_pp' => $liftPp,
+            'relative_gain_pct' => $relGain,
+            'items' => $dispatchItems,
+            'recommendation_text' => $recText,
+        ];
+
+        // 5. Faculty Risk & Recidivism / Pareto Analysis from CT_VIPHAM
+        $facInfo = [];
+        try {
+            $fStmt = $pdo->query("SELECT kh.ID AS faculty_id, kh.TEN_KHOA AS faculty_name,
+                                         CONVERT(VARCHAR(MAX), CAST(kh.TEN_KHOA AS VARBINARY(MAX)), 2) AS faculty_hex,
+                                         COUNT(sv.ID) AS student_total
+                                  FROM KHOA kh
+                                  LEFT JOIN NGANH ng ON ng.KHOA_ID = kh.ID
+                                  LEFT JOIN LOP lp ON lp.NGANH_ID = ng.ID
+                                  LEFT JOIN SINHVIEN sv ON sv.LOP_ID = lp.ID
+                                  GROUP BY kh.ID, kh.TEN_KHOA");
+            while ($fr = $fStmt->fetch(\PDO::FETCH_ASSOC)) {
+                $fid = (int)$fr['faculty_id'];
+                $facInfo[$fid] = [
+                    'faculty_id' => $fid,
+                    'faculty_name' => $this->decodeHexUnicode($fr['faculty_hex'] ?? null, $fr['faculty_name']),
+                    'student_total' => (int)$fr['student_total'],
+                    'violation_count' => 0,
+                    'unique_offenders' => 0,
+                    'repeat_offenders' => 0,
+                ];
+            }
+        } catch (\Throwable) {
+        }
+
+        $totalCtRecords = 0;
+        $uniqueStudents = 0;
+        $repeatStudents = 0;
+        $repeatViolationRecords = 0;
+        $repeatOffendersList = [];
+        $classAgg = [];
+
+        try {
+            $svSql = "SELECT sv.ID AS sv_id, sv.MA_SV, sv.HOTEN,
+                             CONVERT(VARCHAR(MAX), CAST(sv.HOTEN AS VARBINARY(MAX)), 2) AS hoten_hex,
+                             COALESCE(lp.MA_LOP, N'—') AS ma_lop,
+                             COALESCE(kh.ID, 0) AS faculty_id,
+                             COALESCE(kh.TEN_KHOA, N'Chưa phân khoa') AS faculty_name,
+                             CONVERT(VARCHAR(MAX), CAST(COALESCE(kh.TEN_KHOA, N'Chưa phân khoa') AS VARBINARY(MAX)), 2) AS faculty_hex,
+                             COUNT(*) AS cnt
+                      FROM CT_VIPHAM cv
+                      INNER JOIN SINHVIEN sv ON sv.ID = cv.ID_SV
+                      LEFT JOIN LOP lp ON lp.ID = sv.LOP_ID
+                      LEFT JOIN NGANH ng ON ng.ID = lp.NGANH_ID
+                      LEFT JOIN KHOA kh ON kh.ID = ng.KHOA_ID
+                      {$ctWhereSql}
+                      GROUP BY sv.ID, sv.MA_SV, sv.HOTEN, lp.MA_LOP, kh.ID, kh.TEN_KHOA";
+            $svStmt = $pdo->prepare($svSql);
+            $svStmt->execute($ctParams);
+            while ($sr = $svStmt->fetch(\PDO::FETCH_ASSOC)) {
+                $cnt = (int)$sr['cnt'];
+                if ($cnt <= 0) {
+                    continue;
+                }
+                $fid = (int)$sr['faculty_id'];
+                $fName = $this->decodeHexUnicode($sr['faculty_hex'] ?? null, $sr['faculty_name']);
+                if (!isset($facInfo[$fid])) {
+                    $facInfo[$fid] = [
+                        'faculty_id' => $fid,
+                        'faculty_name' => $fName,
+                        'student_total' => 0,
+                        'violation_count' => 0,
+                        'unique_offenders' => 0,
+                        'repeat_offenders' => 0,
+                    ];
+                }
+                $facInfo[$fid]['violation_count'] += $cnt;
+                $facInfo[$fid]['unique_offenders']++;
+                $totalCtRecords += $cnt;
+                $uniqueStudents++;
+
+                $clsCode = (string)($sr['ma_lop'] ?? '—');
+                $clsKey = $clsCode . '|' . $fName;
+                if (!isset($classAgg[$clsKey])) {
+                    $classAgg[$clsKey] = [
+                        'class_code' => $clsCode,
+                        'faculty_name' => $fName,
+                        'violation_count' => 0,
+                        'unique_offenders' => 0,
+                        'repeat_offenders' => 0,
+                    ];
+                }
+                $classAgg[$clsKey]['violation_count'] += $cnt;
+                $classAgg[$clsKey]['unique_offenders']++;
+
+                if ($cnt >= 2) {
+                    $facInfo[$fid]['repeat_offenders']++;
+                    $classAgg[$clsKey]['repeat_offenders']++;
+                    $repeatStudents++;
+                    $repeatViolationRecords += $cnt;
+                    $repeatOffendersList[] = [
+                        'student_id' => (int)$sr['sv_id'],
+                        'student_code' => (string)$sr['MA_SV'],
+                        'student_name' => $this->decodeHexUnicode($sr['hoten_hex'] ?? null, $sr['HOTEN']),
+                        'class_code' => $clsCode,
+                        'faculty_name' => $fName,
+                        'violation_count' => $cnt,
+                    ];
+                }
+            }
+        } catch (\Throwable) {
+        }
+
+        $byFaculty = [];
+        foreach ($facInfo as $fac) {
+            $st = $fac['student_total'];
+            $vc = $fac['violation_count'];
+            $uo = $fac['unique_offenders'];
+            $ro = $fac['repeat_offenders'];
+            $rate100 = $st > 0 ? round($vc / $st * 100, 2) : 0.0;
+            $recPct = $uo > 0 ? round($ro / $uo * 100, 1) : 0.0;
+            if ($rate100 >= 15.0 || ($vc >= 5 && $recPct >= 25.0)) {
+                $risk = 'CAO';
+            } elseif ($rate100 >= 5.0 || $vc >= 2) {
+                $risk = 'TRUNG_BINH';
+            } else {
+                $risk = 'THAP';
+            }
+            $byFaculty[] = array_merge($fac, [
+                'rate_per_100' => $rate100,
+                'recidivism_rate_pct' => $recPct,
+                'risk_level' => $risk,
+            ]);
+        }
+        usort($byFaculty, static function (array $a, array $b): int {
+            $c1 = $b['rate_per_100'] <=> $a['rate_per_100'];
+            if ($c1 !== 0) {
+                return $c1;
+            }
+            $c2 = $b['violation_count'] <=> $a['violation_count'];
+            return $c2 !== 0 ? $c2 : strcmp($a['faculty_name'], $b['faculty_name']);
+        });
+        usort($repeatOffendersList, static function (array $a, array $b): int {
+            $c = $b['violation_count'] <=> $a['violation_count'];
+            return $c !== 0 ? $c : strcmp($a['student_code'], $b['student_code']);
+        });
+        $topClasses = array_values($classAgg);
+        usort($topClasses, static function (array $a, array $b): int {
+            $c1 = $b['violation_count'] <=> $a['violation_count'];
+            if ($c1 !== 0) {
+                return $c1;
+            }
+            return $b['repeat_offenders'] <=> $a['repeat_offenders'];
+        });
+
+        $recidivism = [
+            'total_records' => $totalCtRecords,
+            'unique_students' => $uniqueStudents,
+            'repeat_students' => $repeatStudents,
+            'repeat_violation_records' => $repeatViolationRecords,
+            'recidivism_rate_pct' => $uniqueStudents > 0 ? round($repeatStudents / $uniqueStudents * 100, 1) : 0.0,
+            'repeat_violation_share_pct' => $totalCtRecords > 0 ? round($repeatViolationRecords / $totalCtRecords * 100, 1) : 0.0,
+            'top_faculty' => (!empty($byFaculty) && $byFaculty[0]['violation_count'] > 0) ? $byFaculty[0] : null,
+            'by_faculty' => $byFaculty,
+            'top_classes' => array_slice($topClasses, 0, 10),
+            'repeat_offenders' => array_slice($repeatOffendersList, 0, 10),
+        ];
+
+        // 6. Verified Data-Centric AI Benchmark Snapshot
+        $benchmark = $this->loadModelBenchmarkSnapshot();
+
+        return [
+            'range' => [
+                'period' => $dateRange['period'] ?? 'month',
+                'from' => $dateFrom,
+                'to' => $dateTo,
+                'label' => $dateRange['label'] ?? '',
+            ],
+            'heatmap' => $heatmap,
+            'dispatch' => $dispatch,
+            'recidivism' => $recidivism,
+            'model_benchmark' => $benchmark,
+        ];
+    }
+
+    protected function loadModelBenchmarkSnapshot(): array
+    {
+        $snapshot = [
+            'uniform_model' => 'kd_student_ver3.pt (ConvNeXt-Tiny → MobileNetV3-Large)',
+            'dataset_size' => 2913,
+            'leakage_before' => '148 (train∩val) / 88 (train∩test)',
+            'leakage_after' => '0% (Group Stratified Split)',
+            'field_acc_before' => 64.77,
+            'field_acc_after' => 86.24,
+            'field_macro_f1_before' => 0.629,
+            'field_macro_f1_after' => 0.838,
+            'person_level_acc' => 93.75,
+            'ece' => 0.0803,
+            'latency_ms' => 8.83,
+            'card_roc_auc' => 0.905,
+            'uniform_roc_auc' => 0.967,
+        ];
+
+        $root = dirname(base_path());
+        $calibFile = $root . DIRECTORY_SEPARATOR . 'train_final_version' . DIRECTORY_SEPARATOR . 'reports' . DIRECTORY_SEPARATOR . 'calibration_report.json';
+        if (is_file($calibFile)) {
+            $calib = json_decode((string)@file_get_contents($calibFile), true);
+            if (is_array($calib)) {
+                $snapshot['field_acc_before'] = isset($calib['baseline_prod_metrics']['accuracy']) ? round($calib['baseline_prod_metrics']['accuracy'] * 100, 2) : $snapshot['field_acc_before'];
+                $snapshot['field_acc_after'] = isset($calib['candidate_best_metrics']['accuracy']) ? round($calib['candidate_best_metrics']['accuracy'] * 100, 2) : $snapshot['field_acc_after'];
+                $snapshot['field_macro_f1_before'] = $calib['baseline_prod_metrics']['macro_f1'] ?? $snapshot['field_macro_f1_before'];
+                $snapshot['field_macro_f1_after'] = $calib['candidate_best_metrics']['macro_f1'] ?? $snapshot['field_macro_f1_after'];
+                $snapshot['person_level_acc'] = isset($calib['person_level_accuracy']) ? round($calib['person_level_accuracy'] * 100, 2) : $snapshot['person_level_acc'];
+                $snapshot['ece'] = $calib['ece_candidate'] ?? $snapshot['ece'];
+                $snapshot['latency_ms'] = $calib['latency_ms_per_crop_candidate'] ?? $snapshot['latency_ms'];
+            }
+        }
+
+        $metricsFile = $root . DIRECTORY_SEPARATOR . 'Final_System' . DIRECTORY_SEPARATOR . 'evaluation' . DIRECTORY_SEPARATOR . 'outputs' . DIRECTORY_SEPARATOR . 'report' . DIRECTORY_SEPARATOR . 'metrics.json';
+        if (is_file($metricsFile)) {
+            $m = json_decode((string)@file_get_contents($metricsFile), true);
+            if (is_array($m)) {
+                $uAuc = $m['models']['uniform']['current']['roc_auc'] ?? null;
+                $cAuc = $m['models']['card']['roc_auc'] ?? null;
+                if ($uAuc !== null) {
+                    $snapshot['uniform_roc_auc'] = round((float)$uAuc, 3);
+                }
+                if ($cAuc !== null) {
+                    $snapshot['card_roc_auc'] = round((float)$cAuc, 3);
+                }
+            }
+        }
+
+        return $snapshot;
     }
 }
 

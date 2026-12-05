@@ -225,6 +225,7 @@ __pycache__
 # Project custom ignores
 Training/
 task/
+demo_web/
 graphify-out/
 Architecture_system.md
 *.pt

@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AccountController;
+use App\Http\Controllers\AnalyticsController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\CatalogController;
 use App\Http\Controllers\CimProxyController;
@@ -26,6 +27,7 @@ Route::middleware(['auth.cim'])->group(function () {
     Route::get('/ql-sinhvien', [StudentController::class, 'index'])->name('students');
     Route::get('/camera-khuvuc', [FacilityController::class, 'index'])->name('facilities');
     Route::get('/reporting', [ReportController::class, 'index'])->name('reports');
+    Route::get('/phan-tich-dieu-phoi', [AnalyticsController::class, 'index'])->name('analytics');
     Route::get('/danh-muc', [CatalogController::class, 'index'])->name('catalogs');
     Route::get('/doi-mat-khau', [AuthController::class, 'showChangePassword'])->name('password.change');
     Route::post('/doi-mat-khau', [AuthController::class, 'changePassword']);

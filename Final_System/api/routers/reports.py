@@ -124,6 +124,39 @@ def report_summary(
     }}
 
 
+@router.get("/analytics/decision-support", summary="Phân tích điểm nóng 2D, rủi ro Khoa/Lớp & tối ưu điều phối Đội Cờ Đỏ")
+def analytics_decision_support(
+    period: str = Query(default="month", pattern=PERIOD_PATTERN),
+    anchor: date | None = None,
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    academic_year: str | None = Query(default=None, pattern=ACADEMIC_YEAR_PATTERN),
+    term: int | None = Query(default=None, ge=1, le=3),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    area_id: int | None = Query(default=None, ge=1),
+    camera_id: int | None = Query(default=None, ge=1),
+    type_id: int | None = Query(default=None, ge=1),
+    staff_count: int = Query(default=5, ge=1, le=30),
+    shift: str = Query(default="all", pattern="^(all|morning|afternoon|evening)$"),
+    alpha: float = Query(default=0.65, ge=0.1, le=0.95),
+    max_per_area: int = Query(default=3, ge=1, le=10),
+    _: CurrentUser = Depends(require_roles()),
+    db: Database = Depends(get_db),
+    settings: Settings = Depends(get_settings_dep),
+):
+    report_range = _range(db, settings, period, anchor, month, academic_year, term, date_from, date_to)
+    filters = reports.report_filters(report_range, area_id, camera_id, type_id)
+    analytics = reports.decision_support_analytics(
+        db, filters, total_staff=staff_count, shift=shift, alpha=alpha, max_per_area=max_per_area
+    )
+    return {"data": {
+        "range": {"period": report_range.period, "from": report_range.date_from, "to": report_range.date_to,
+                  "label": report_range.label},
+        "filters": [{"label": label, "value": value} for label, value in reports.describe_filters(db, filters)],
+        **analytics,
+    }}
+
+
 @router.get("/reports/export", summary="Xuất báo cáo Excel (.xlsx) hoặc PDF tích hợp phân tích AI")
 def report_export(
     format: str = Query(pattern="^(xlsx|pdf)$"),

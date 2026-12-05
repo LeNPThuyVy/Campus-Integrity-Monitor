@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from api.analytics_engine import (
+    analyze_faculty_recidivism,
+    build_spatiotemporal_heatmap,
+    optimize_redflag_dispatch,
+)
 from api.database import Database
 from api.errors import validation_error
 from api.repositories import facilities
@@ -220,3 +225,156 @@ def detail_rows(db: Database, filters: ViolationFilters, limit: int = 5000) -> l
         f"{where} ORDER BY b.THOI_DIEM DESC",
         [limit, *params],
     )
+
+
+def decision_support_analytics(
+    db: Database,
+    filters: ViolationFilters,
+    total_staff: int = 5,
+    shift: str = "all",
+    alpha: float = 0.65,
+    max_per_area: int = 3,
+) -> dict[str, Any]:
+    """Compute spatio-temporal heatmap, optimal Red-Flag dispatch, and faculty recidivism risk."""
+    if filters.date_from is None or filters.date_to is None:
+        raise validation_error("Cần khoảng thời gian để phân tích.")
+
+    areas_raw = facilities.list_areas(db, include_inactive=False)
+    areas = [{"id": a["id"], "name": a["name"]} for a in areas_raw]
+
+    area_hour_map: dict[tuple[int, int], dict[str, Any]] = {}
+    wd_hour_map: dict[tuple[int, int], int] = {}
+
+    # 1. Camera AI violations (PHAT_HIEN_VIPHAM)
+    where_cam, params_cam = filters.where_clause()
+    cam_area_rows = db.fetch_all(
+        "SELECT COALESCE(k.ID, 0) AS KHU_VUC_ID, COALESCE(k.TEN_KHU_VUC, N'Khu vực chung') AS TEN_KHU_VUC, "
+        "DATEPART(HOUR, b.THOI_DIEM) AS GIO, COUNT_BIG(*) AS SO_LUONG "
+        "FROM dbo.PHAT_HIEN_VIPHAM b "
+        "LEFT JOIN dbo.ANH_VIPHAM a ON a.PHAT_HIEN_ID = b.ID "
+        "LEFT JOIN dbo.CAMERA c ON c.ID = a.CAMERA_ID "
+        "LEFT JOIN dbo.KHU_VUC k ON k.ID = c.KHU_VUC_ID "
+        f"{where_cam} "
+        "GROUP BY COALESCE(k.ID, 0), COALESCE(k.TEN_KHU_VUC, N'Khu vực chung'), DATEPART(HOUR, b.THOI_DIEM)",
+        params_cam,
+    )
+    for row in cam_area_rows:
+        key = (int(row["KHU_VUC_ID"] or 0), int(row["GIO"] or 0))
+        entry = area_hour_map.setdefault(
+            key, {"area_id": key[0], "area_name": row["TEN_KHU_VUC"], "hour": key[1], "count": 0}
+        )
+        entry["count"] += int(row["SO_LUONG"] or 0)
+
+    cam_wd_rows = db.fetch_all(
+        "SELECT ((DATEDIFF(DAY, '19000101', b.THOI_DIEM) % 7) + 1) AS THU, "
+        "DATEPART(HOUR, b.THOI_DIEM) AS GIO, COUNT_BIG(*) AS SO_LUONG "
+        "FROM dbo.PHAT_HIEN_VIPHAM b "
+        "LEFT JOIN dbo.ANH_VIPHAM a ON a.PHAT_HIEN_ID = b.ID "
+        "LEFT JOIN dbo.CAMERA c ON c.ID = a.CAMERA_ID "
+        f"{where_cam} "
+        "GROUP BY ((DATEDIFF(DAY, '19000101', b.THOI_DIEM) % 7) + 1), DATEPART(HOUR, b.THOI_DIEM)",
+        params_cam,
+    )
+    for row in cam_wd_rows:
+        key = (int(row["THU"] or 1), int(row["GIO"] or 0))
+        wd_hour_map[key] = wd_hour_map.get(key, 0) + int(row["SO_LUONG"] or 0)
+
+    # 2. Manual student violation logs (CT_VIPHAM)
+    ct_conditions = ["cv.NGAY_VIPHAM >= ?", "cv.NGAY_VIPHAM <= ?"]
+    ct_params: list[Any] = [filters.date_from, filters.date_to]
+    if filters.area_id is not None:
+        ct_conditions.append("cv.KHU_VUC_ID = ?")
+        ct_params.append(filters.area_id)
+    if filters.type_id is not None:
+        ct_conditions.append("cv.ID_LOI = ?")
+        ct_params.append(filters.type_id)
+    ct_where = "WHERE " + " AND ".join(ct_conditions)
+
+    try:
+        ct_area_rows = db.fetch_all(
+            "SELECT COALESCE(k.ID, 0) AS KHU_VUC_ID, COALESCE(k.TEN_KHU_VUC, N'Khu vực chung') AS TEN_KHU_VUC, "
+            "DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2)))) AS GIO, "
+            "COUNT_BIG(*) AS SO_LUONG "
+            "FROM dbo.CT_VIPHAM cv "
+            "LEFT JOIN dbo.KHU_VUC k ON k.ID = cv.KHU_VUC_ID "
+            f"{ct_where} "
+            "GROUP BY COALESCE(k.ID, 0), COALESCE(k.TEN_KHU_VUC, N'Khu vực chung'), "
+            "DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2))))",
+            ct_params,
+        )
+        for row in ct_area_rows:
+            key = (int(row["KHU_VUC_ID"] or 0), int(row["GIO"] or 0))
+            entry = area_hour_map.setdefault(
+                key, {"area_id": key[0], "area_name": row["TEN_KHU_VUC"], "hour": key[1], "count": 0}
+            )
+            entry["count"] += int(row["SO_LUONG"] or 0)
+
+        ct_wd_rows = db.fetch_all(
+            "SELECT ((DATEDIFF(DAY, '19000101', cv.NGAY_VIPHAM) % 7) + 1) AS THU, "
+            "DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2)))) AS GIO, "
+            "COUNT_BIG(*) AS SO_LUONG "
+            "FROM dbo.CT_VIPHAM cv "
+            f"{ct_where} "
+            "GROUP BY ((DATEDIFF(DAY, '19000101', cv.NGAY_VIPHAM) % 7) + 1), "
+            "DATEPART(HOUR, COALESCE(cv.THOI_DIEM, DATEADD(HOUR, 7, CAST(cv.NGAY_VIPHAM AS DATETIME2))))",
+            ct_params,
+        )
+        for row in ct_wd_rows:
+            key = (int(row["THU"] or 1), int(row["GIO"] or 0))
+            wd_hour_map[key] = wd_hour_map.get(key, 0) + int(row["SO_LUONG"] or 0)
+    except Exception:
+        pass
+
+    # 3. Faculty & student recidivism analysis from CT_VIPHAM + KHOA/NGANH/LOP/SINHVIEN
+    faculty_totals: list[dict[str, Any]] = []
+    student_rows: list[dict[str, Any]] = []
+    try:
+        fac_rows = db.fetch_all(
+            "SELECT kh.ID AS KHOA_ID, kh.TEN_KHOA, COUNT(sv.ID) AS SO_SV "
+            "FROM dbo.KHOA kh "
+            "LEFT JOIN dbo.NGANH ng ON ng.KHOA_ID = kh.ID "
+            "LEFT JOIN dbo.LOP lp ON lp.NGANH_ID = ng.ID "
+            "LEFT JOIN dbo.SINHVIEN sv ON sv.LOP_ID = lp.ID "
+            "GROUP BY kh.ID, kh.TEN_KHOA"
+        )
+        faculty_totals = [
+            {"faculty_id": r["KHOA_ID"], "faculty_name": r["TEN_KHOA"], "student_total": r["SO_SV"]}
+            for r in fac_rows
+        ]
+        sv_rows = db.fetch_all(
+            "SELECT sv.ID AS SV_ID, sv.MA_SV, sv.HOTEN, COALESCE(lp.MA_LOP, N'—') AS MA_LOP, "
+            "COALESCE(kh.ID, 0) AS KHOA_ID, COALESCE(kh.TEN_KHOA, N'Chưa phân khoa') AS TEN_KHOA, "
+            "COUNT_BIG(*) AS SO_LAN "
+            "FROM dbo.CT_VIPHAM cv "
+            "INNER JOIN dbo.SINHVIEN sv ON sv.ID = cv.ID_SV "
+            "LEFT JOIN dbo.LOP lp ON lp.ID = sv.LOP_ID "
+            "LEFT JOIN dbo.NGANH ng ON ng.ID = lp.NGANH_ID "
+            "LEFT JOIN dbo.KHOA kh ON kh.ID = ng.KHOA_ID "
+            f"{ct_where} "
+            "GROUP BY sv.ID, sv.MA_SV, sv.HOTEN, lp.MA_LOP, kh.ID, kh.TEN_KHOA",
+            ct_params,
+        )
+        student_rows = [
+            {
+                "student_id": r["SV_ID"],
+                "student_code": r["MA_SV"],
+                "student_name": r["HOTEN"],
+                "class_code": r["MA_LOP"],
+                "faculty_id": r["KHOA_ID"],
+                "faculty_name": r["TEN_KHOA"],
+                "violation_count": r["SO_LAN"],
+            }
+            for r in sv_rows
+        ]
+    except Exception:
+        pass
+
+    area_hour_list = list(area_hour_map.values())
+    wd_hour_list = [{"weekday": k[0], "hour": k[1], "count": v} for k, v in wd_hour_map.items()]
+
+    heatmap = build_spatiotemporal_heatmap(area_hour_list, wd_hour_list, areas)
+    dispatch = optimize_redflag_dispatch(
+        area_hour_list, areas, total_staff=total_staff, shift=shift, alpha=alpha, max_per_area=max_per_area
+    )
+    recidivism = analyze_faculty_recidivism(student_rows, faculty_totals)
+    return {"heatmap": heatmap, "dispatch": dispatch, "recidivism": recidivism}

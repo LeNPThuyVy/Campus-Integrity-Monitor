@@ -15,7 +15,7 @@ from evaluation import charts
 from evaluation.common import (BASE, EVAL_DIR, NO_BRIGHTNESS, REALTIME, REPORT_DIR, VOTING_KEYS, gt_status,
                                list_videos, fmt, load_labels, load_person_counts, md_image, md_table, pct,
                                read_json, write_csv, write_json)
-from evaluation.metrics import binary_report, confusion_matrix, summary_stats
+from evaluation.metrics import binary_report, bootstrap_ci, confusion_matrix, summary_stats
 from evaluation.replay import FRAME_LEVEL, load_run, replay, replay_mapped
 
 GT_CLASSES = ["COMPLIANT", "UNIFORM", "NO_CARD", "BOTH"]
@@ -105,10 +105,18 @@ def compute_metrics(persons: list[dict], video_hours: float) -> dict:
     false_alarms = sum(1 for p in persons if p["gt"] == "COMPLIANT" and p["pred"] in VIOLATIONS)
     with_events = [p for p in persons if p["events"]]
     delays = [p["delay_s"] for p in persons if p["gt"] in VIOLATIONS and p["pred"] in VIOLATIONS]
+    acc_ci = bootstrap_ci(gt, pred, lambda yt, yp: sum(a == b for a, b in zip(yt, yp)) / len(yt) if len(yt) else 0.0)
+    viol_f1_ci = bootstrap_ci(
+        [g in VIOLATIONS for g in gt],
+        flagged,
+        lambda yt, yp: binary_report(yt, yp)["f1"],
+    )
     return {
         "persons": len(persons),
         "accuracy_4_classes": sum(g == q for g, q in zip(gt, pred)) / len(persons),
+        "accuracy_4_classes_ci95": [round(acc_ci[0], 4), round(acc_ci[1], 4)],
         "violation": violation,
+        "violation_f1_ci95": [round(viol_f1_ci[0], 4), round(viol_f1_ci[1], 4)],
         "uniform": uniform,
         "card": card,
         "confusion": confusion_matrix(gt, pred, GT_CLASSES, PRED_CLASSES).tolist(),
@@ -344,7 +352,8 @@ def evaluate() -> tuple[dict, str]:
         "### 4.1 Kết quả tổng hợp",
         md_table(["Tiêu chí", "Precision", "Recall", "F1", "Số người vi phạm thực tế"], criteria_rows),
         md_table(["Chỉ số", "Giá trị"], [
-            ["Accuracy phân loại 4 trạng thái", pct(m["accuracy_4_classes"])],
+            ["Accuracy phân loại 4 trạng thái", f"{pct(m['accuracy_4_classes'])} (95% CI: {pct(m['accuracy_4_classes_ci95'][0])} – {pct(m['accuracy_4_classes_ci95'][1])})"],
+            ["F1 phát hiện vi phạm (bất kỳ)", f"{fmt(m['violation']['f1'], 3)} (95% CI: {fmt(m['violation_f1_ci95'][0], 3)} – {fmt(m['violation_f1_ci95'][1], 3)})"],
             ["Tổng số cảnh báo (event)", m["events"]],
             ["Cảnh báo sai (người đúng tác phong bị báo vi phạm)", m["false_alarms"]],
             ["Cảnh báo sai / giờ video", fmt(m["false_alarms_per_hour"], 2)],

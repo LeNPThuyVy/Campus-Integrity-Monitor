@@ -21,6 +21,7 @@
       ['route' => 'dashboard', 'path' => '/home', 'icon' => 'dashboard', 'label' => 'Tổng quan', 'roles' => ['ADMIN', 'CTSV']],
       ['route' => 'violations', 'path' => '/list-vipham', 'icon' => 'warning', 'label' => 'Bản ghi vi phạm', 'roles' => ['ADMIN', 'CTSV']],
       ['route' => 'reports', 'path' => '/reporting', 'icon' => 'bar_chart', 'label' => 'Thống kê & báo cáo', 'roles' => ['ADMIN', 'CTSV']],
+      ['route' => 'analytics', 'path' => '/phan-tich-dieu-phoi', 'icon' => 'insights', 'label' => 'Phân tích & điều phối', 'roles' => ['ADMIN', 'CTSV']],
       ['route' => 'students', 'path' => '/ql-sinhvien', 'icon' => 'school', 'label' => 'Sinh viên', 'roles' => ['ADMIN', 'CTSV']],
       ['route' => 'catalogs', 'path' => '/danh-muc', 'icon' => 'category', 'label' => 'Danh mục', 'roles' => ['ADMIN', 'CTSV']],
       ['route' => 'facilities', 'path' => '/camera-khuvuc', 'icon' => 'videocam', 'label' => 'Camera & khu vực', 'roles' => ['ADMIN', 'CTSV']],

@@ -112,3 +112,23 @@ def summary_stats(values) -> dict:
         "min": float(values.min()),
         "max": float(values.max()),
     }
+
+
+def bootstrap_ci(y_true, y_pred, metric_fn, n_boot: int = 1000, alpha: float = 0.05, seed: int = 42) -> tuple[float, float]:
+    """Non-parametric percentile bootstrap confidence interval (reproducible via seed)."""
+    yt = np.asarray(list(y_true))
+    yp = np.asarray(list(y_pred))
+    n = len(yt)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        val = float(metric_fn(yt, yp))
+        return val, val
+    rng = np.random.default_rng(seed)
+    stats = np.empty(n_boot, dtype=float)
+    for i in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        stats[i] = float(metric_fn(yt[idx], yp[idx]))
+    lo = float(np.percentile(stats, 100.0 * (alpha / 2.0)))
+    hi = float(np.percentile(stats, 100.0 * (1.0 - alpha / 2.0)))
+    return lo, hi

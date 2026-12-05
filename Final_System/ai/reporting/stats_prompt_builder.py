@@ -70,6 +70,32 @@ class StatsPromptBuilder:
                 if w.get("count", 0) > 0:
                     lines.append(f"  + {w.get('name')}: {w.get('count')} lượt")
 
+        decision_support = summary.get("decision_support")
+        if isinstance(decision_support, dict):
+            lines.append("ĐỀ XUẤT ĐIỀU PHỐI & PHÂN TÍCH RỦI RO TỪ MÔ HÌNH:")
+            anomalies = decision_support.get("anomalies") or []
+            if anomalies:
+                anom_str = ", ".join(
+                    f"{a.get('area_name')} ({a.get('hour_label')}: {a.get('count')} lượt, Z={a.get('z_score')})"
+                    for a in anomalies[:3]
+                )
+                lines.append(f"  + Điểm bất thường không gian – thời gian (Z-score >= 1.5): {anom_str}")
+            dispatch = decision_support.get("dispatch") or {}
+            if dispatch.get("recommendation_text"):
+                lines.append(f"  + Tối ưu phân bổ Đội Cờ Đỏ: {dispatch.get('recommendation_text')}")
+            top_faculties = decision_support.get("top_faculties") or []
+            if top_faculties:
+                fac_risk = ", ".join(
+                    f"{f.get('faculty_name')}: {f.get('violation_count')} lượt ({f.get('rate_per_100')} lượt/100 SV)"
+                    for f in top_faculties[:3]
+                    if f.get("violation_count", 0) > 0
+                )
+                if fac_risk:
+                    lines.append(f"  + Khoa có tỷ lệ vi phạm chuẩn hóa cao nhất: {fac_risk}")
+            recid_pct = decision_support.get("repeat_violation_share_pct")
+            if recid_pct is not None:
+                lines.append(f"  + Tỷ trọng lượt vi phạm từ nhóm sinh viên tái phạm (>= 2 lần): {recid_pct}%")
+
         if details:
             lines.append(f"Danh sách mẫu các sự kiện vi phạm đã ghi nhận ({min(len(details), 20)} bản ghi gần nhất):")
             for d in details[:20]:
@@ -150,6 +176,13 @@ class StatsPromptBuilder:
         peak_area = summary.get("peak_area")
         peak_area_str = f"{peak_area.get('name')} ({peak_area.get('count')} lượt)" if isinstance(peak_area, dict) and peak_area.get("name") else "Khu vực chung"
 
+        ds = summary.get("decision_support")
+        dispatch_line = (
+            f"- Tăng cường kiểm soát tại cổng và sảnh giảng đường: {ds['dispatch']['recommendation_text']}"
+            if isinstance(ds, dict) and isinstance(ds.get("dispatch"), dict) and ds["dispatch"].get("recommendation_text")
+            else f"- Tăng cường kiểm soát tại cổng và sảnh giảng đường: Đội Cờ đỏ bố trí nhân sự trực chốt tại {peak_area_str} vào khung giờ {peak_hour_str}, kiểm tra thẻ và yêu cầu chỉnh đốn đồng phục trước khi vào sảnh."
+        )
+
         return (
             "I. ĐÁNH GIÁ TÌNH HÌNH THỰC HIỆN\n"
             "1. Kết quả ghi nhận chung\n"
@@ -161,7 +194,7 @@ class StatsPromptBuilder:
             f"- Về địa bàn trọng điểm: Khu vực tập trung nhiều vi phạm nhất là {peak_area_str}, nơi có lưu lượng sinh viên di chuyển vào giảng đường đông đúc.\n\n"
             "II. KIẾN NGHỊ VÀ GIẢI PHÁP THỰC HIỆN\n"
             "Để chấn chỉnh nề nếp học đường và hạn chế tình trạng tái phạm, Phòng Công tác Sinh viên đề xuất triển khai các biện pháp sau:\n"
-            f"- Tăng cường kiểm soát tại cổng và sảnh giảng đường: Đội Cờ đỏ bố trí nhân sự trực chốt tại {peak_area_str} vào khung giờ {peak_hour_str}, kiểm tra thẻ và yêu cầu chỉnh đốn đồng phục trước khi vào sảnh.\n"
+            f"{dispatch_line}\n"
             "- Phối hợp quản lý cấp Khoa và Lớp: Phòng CTSV trích xuất danh sách vi phạm gửi về Văn phòng các Khoa, đề nghị Cố vấn học tập làm việc trực tiếp, nhắc nhở và yêu cầu viết bản cam kết.\n"
             "- Áp dụng chế tài điểm rèn luyện: Thực hiện trừ điểm rèn luyện theo đúng Quy chế công tác sinh viên hiện hành; với lỗi vi phạm kép đề xuất áp dụng mức trừ tương ứng để tăng tính răn đe.\n"
             "- Đẩy mạnh tuyên truyền trực quan: Phối hợp Đoàn Thanh niên – Hội Sinh viên đặt bảng nhắc nhở tại cổng trường và lồng ghép phổ biến quy chế vào sinh hoạt lớp.\n\n"
