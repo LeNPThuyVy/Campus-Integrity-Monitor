@@ -20,6 +20,7 @@ from api.routers import reports as report_routes
 from api.routers import system as system_routes
 from api.routers import violations as violation_routes
 from api.routes import router
+from api.seeder import ensure_competition_seed, should_auto_seed
 from api.settings import get_settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -32,6 +33,18 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     app.state.settings = settings
     app.state.db = Database(settings.database)
+    if should_auto_seed(settings.database.name):
+        try:
+            seed_res = ensure_competition_seed(app.state.db)
+            if not seed_res["skipped"]:
+                logger.info(
+                    "Auto-seeded HUIT dataset: +%d classes, +%d students, +%d violations",
+                    seed_res["inserted_classes"],
+                    seed_res["inserted_students"],
+                    seed_res["inserted_violations"],
+                )
+        except Exception as exc:
+            logger.warning("Auto-seeder skipped due to DB state/error: %s", exc)
     if settings.r2_access_key and settings.r2_secret_key and settings.r2_endpoint:
         from api.r2_storage import R2EvidenceStorage
         app.state.evidence_storage = R2EvidenceStorage(
